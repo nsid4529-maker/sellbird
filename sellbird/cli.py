@@ -1135,6 +1135,12 @@ def cmd_import(args):
     if not args.dry_run and counts["added"]:
         print(f"    {counts['verified']} verified, {counts['risky']} catch-all, "
               f"{counts['guess']} not checked (a guess is never sent to)")
+    if counts["drafts"]:
+        where = "would wait" if args.dry_run else "wait"
+        print(f"    {counts['drafts']} of your own drafts {where} in the Outbox for your approval "
+              "(no follow-ups; Sellbird writes nothing for these people)")
+    if counts["drafts_unchecked"]:
+        print(f"    {counts['drafts_unchecked']} drafts not queued: the address isn't verified, so it would never be sent")
     for key, words in (("already_here", "already in People"),
                        ("never_email", "on your never-email list, left out"),
                        ("invalid", "address does not exist, left out")):
@@ -1537,7 +1543,8 @@ def main():
     desktop_cli.register(subparsers)
 
     sub = subparsers.add_parser("import", help="Bring your own list in from a CSV (emails nobody)")
-    sub.add_argument("file", help="A CSV with a header row; one column must be email")
+    sub.add_argument("file", help="A CSV with a header row; one column must be email. "
+                     "Optional subject and body columns queue your own drafts for approval")
     sub.add_argument("--no-check", action="store_true",
                      help="Skip checking each address; every one stays a guess and is never sent to")
     sub.add_argument("--dry-run", action="store_true", help="Count what would be added; change nothing")
