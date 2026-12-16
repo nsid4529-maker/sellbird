@@ -9,6 +9,11 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Import your own drafts.** `sellbird import` reads optional `subject` and
+  `body` columns (`Email Subject` and `Email Body` work too). Each person with
+  both and a verified or catch-all address gets that exact email in the
+  Outbox, waiting for approval even on autopilot, in one campaign of its own
+  with no follow-ups. Sellbird writes nothing of its own for them.
 - **OpenStreetMap finds restaurants and cafes.** The free source had no
   food-and-drink categories, so an ICP of restaurants or cafes stopped with
   "OpenStreetMap has no category". `restaurant`, `cafe` and `coffee` now map

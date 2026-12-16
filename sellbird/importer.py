@@ -6,6 +6,12 @@ A CSV with a header row. Only ``email`` is required; ``first_name``,
 address is checked the same way a found one is, so an imported person is
 labelled verified, risky, invalid or guess, and a guess is never sent to.
 
+Your own drafts: when the file also has ``subject`` and ``body`` columns
+(``Email Subject`` and ``Email Body`` work too), each person with both filled
+in and a verified or catch-all address gets that exact email waiting in the
+Outbox for approval, in one campaign of its own with no follow-ups. Sellbird
+writes nothing for them. It waits for approval even on autopilot.
+
 What an import never does: email anyone (people land in People with the
 source "import" and wait for a campaign), import someone who opted out or
 bounced (the never-email list wins), or record consent to calls or texts. A
@@ -18,7 +24,9 @@ from __future__ import annotations
 import csv
 import io
 import re
+from datetime import datetime, timezone
 
+from sellbird.models.campaign import Campaign, EmailStep
 from sellbird.models.prospect import Prospect
 
 MAX_ROWS = 20_000
@@ -34,7 +42,13 @@ _COLUMNS = {
     "company": ("company", "companyname", "organization", "organisation", "account", "business"),
     "phone": ("phone", "phonenumber", "mobile", "cell", "telephone"),
     "linkedin_url": ("linkedin", "linkedinurl", "linkedinprofile"),
+    "subject": ("subject", "emailsubject", "subjectline"),
+    "body": ("body", "emailbody", "message", "emailtext"),
 }
+
+# Imported drafts are staged only to addresses that can be sent to.
+_DRAFTABLE = ("verified", "risky")
+DRAFT_CAMPAIGN_NAME = "Imported drafts"
 
 
 def _key(header: str) -> str:
@@ -43,6 +57,12 @@ def _key(header: str) -> str:
 
 def _clean(value, limit: int = 200) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def _clean_body(value, limit: int = 5000) -> str:
+    """An email body keeps its line breaks; only the ends are trimmed."""
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()[:limit]
 
 
 def read_rows(text: str) -> tuple[list[dict], list[str]]:
@@ -77,9 +97,13 @@ def read_rows(text: str) -> tuple[list[dict], list[str]]:
         first, last = get("first_name"), get("last_name")
         if not first and not last and get("name"):
             first, _, last = get("name").partition(" ")
+        subject, body = get("subject"), _clean_body(row.get(column["body"])) if "body" in column else ""
+        if not (subject and body):
+            subject = body = ""      # half a draft is no draft: Sellbird leaves it to you
         people.append({"email": email, "first_name": first, "last_name": last.strip(),
                        "title": get("title"), "company": get("company"),
-                       "phone": get("phone")[:40], "linkedin_url": get("linkedin_url")})
+                       "phone": get("phone")[:40], "linkedin_url": get("linkedin_url"),
+                       "subject": subject, "body": body})
     return people, problems
 
 
@@ -88,7 +112,8 @@ async def import_people(state, people: list[dict], *, check=None, dry_run: bool 
     address (verified, risky, invalid or guess); without it every address is
     a guess, which is never sent to. Returns the counts."""
     counts = {"added": 0, "already_here": 0, "never_email": 0, "invalid": 0,
-              "verified": 0, "risky": 0, "guess": 0}
+              "verified": 0, "risky": 0, "guess": 0, "drafts": 0, "drafts_unchecked": 0}
+    drafts: list[tuple[str, dict]] = []
     blocked = await state.suppressed_among([p["email"] for p in people])
     for person in people:
         email = person["email"]
@@ -106,6 +131,8 @@ async def import_people(state, people: list[dict], *, check=None, dry_run: bool 
             continue
         if dry_run:
             counts["added"] += 1
+            if person.get("subject"):
+                counts["drafts"] += 1
             continue
         prospect = Prospect(
             first_name=person["first_name"], last_name=person["last_name"], email=email,
@@ -116,6 +143,39 @@ async def import_people(state, people: list[dict], *, check=None, dry_run: bool 
         await state.set_lead_source(prospect_id, "import")
         counts["added"] += 1
         counts[status if status in ("verified", "risky") else "guess"] += 1
+        if person.get("subject"):
+            if status in _DRAFTABLE:
+                drafts.append((prospect_id, person))
+            else:
+                counts["drafts_unchecked"] += 1
+    if drafts:
+        counts["drafts"] = await _stage_drafts(state, drafts)
     if not dry_run and counts["added"]:
         await state.log_action("people_imported", "cli", {k: v for k, v in counts.items() if v})
     return counts
+
+
+async def _stage_drafts(state, drafts: list[tuple[str, dict]]) -> int:
+    """Put each person's own draft in the Outbox, waiting for approval.
+
+    One campaign holds them, already active, so the Sender never renders a
+    template over them, and each person is marked queued so the Writer never
+    writes a sequence of its own for them. One step: no follow-ups."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    campaign_id = await state.add_campaign(Campaign(
+        id="", name=f"{DRAFT_CAMPAIGN_NAME} {now:%Y-%m-%d %H:%M}", channel="email", status="active",
+        sequence=[EmailStep(step=1, subject="(each person's own subject)",
+                            body="Each person's own email, imported with them.")],
+        prospect_ids=[pid for pid, _ in drafts]))
+    staged = 0
+    for prospect_id, person in drafts:
+        item_id = await state.add_outbox_item(
+            prospect_id=prospect_id, campaign_id=campaign_id, step=1, to_email=person["email"],
+            subject=person["subject"], body=person["body"], send_at=now.isoformat(),
+            status="pending_review")
+        if item_id:
+            staged += 1
+            await state.queue_prospect_if_unsent(prospect_id)
+    if staged:
+        await state.log_action("imported_drafts_staged", "cli", {"campaign_id": campaign_id, "drafts": staged})
+    return staged

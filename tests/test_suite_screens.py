@@ -265,7 +265,8 @@ def test_reading_a_list_keeps_each_address_once_and_says_what_it_left_out():
     people, problems = importer.read_rows("﻿" + CSV)
     assert [p["email"] for p in people] == ["pat@example.com", "gone@example.net", "dead@example.org"]
     assert people[0] == {"email": "pat@example.com", "first_name": "Pat", "last_name": "Lee", "title": "Owner",
-                         "company": "Example Plumbing", "phone": "303-555-0100", "linkedin_url": ""}
+                         "company": "Example Plumbing", "phone": "303-555-0100", "linkedin_url": "",
+                         "subject": "", "body": ""}
     assert problems == ["Row 4: not an email address."]
     assert importer.read_rows("name,phone\nPat,1\n")[1][0].startswith("No email column")
     assert importer.read_rows("email,name\nkit@example.com,Kit Van Dyke\n")[0][0]["last_name"] == "Van Dyke"
@@ -285,7 +286,7 @@ def test_an_import_checks_addresses_skips_the_never_email_list_and_emails_nobody
 
     counts = run(importer.import_people(state, people, check=check))
     assert counts == {"added": 1, "already_here": 0, "never_email": 1, "invalid": 1,
-                      "verified": 1, "risky": 0, "guess": 0}
+                      "verified": 1, "risky": 0, "guess": 0, "drafts": 0, "drafts_unchecked": 0}
     pat = run(state.get_prospect_by_email("pat@example.com"))
     assert (pat.email_status, pat.source, pat.company) == ("verified", "import", "Example Plumbing")
     with sqlite3.connect(state.db_path) as conn:
@@ -295,6 +296,46 @@ def test_an_import_checks_addresses_skips_the_never_email_list_and_emails_nobody
 
     again = run(importer.import_people(state, people, check=check))
     assert again["added"] == 0 and again["already_here"] == 1
+
+
+DRAFTS_CSV = """email,first name,company,Email Subject,Email Body
+kit@example.com,Kit,Example Dental,A quick question,"Hi Kit,
+
+Would you have 20 minutes next week?
+
+Thanks,
+Sam"
+lee@example.net,Lee,Example Roofing,A quick question,"Hi Lee,
+
+Same question."
+ash@example.org,Ash,Example Bakery,A quick question,
+max@example.com,Max,Example Law,,
+"""
+
+
+def test_imported_drafts_wait_for_approval_and_sellbird_writes_nothing_for_them(tmp_path):
+    state = StateManager(str(tmp_path / "sellbird.db"))
+    run(state.init_db())
+    people, _ = importer.read_rows(DRAFTS_CSV)
+    assert people[0]["body"] == "Hi Kit,\n\nWould you have 20 minutes next week?\n\nThanks,\nSam"
+    assert people[2]["subject"] == "" and people[2]["body"] == ""     # half a draft is no draft
+
+    async def check(email):
+        return "guess" if email.startswith("lee") else "verified"
+
+    assert run(importer.import_people(state, people, check=check, dry_run=True))["drafts"] == 2
+    counts = run(importer.import_people(state, people, check=check))
+    assert counts["added"] == 4 and counts["drafts"] == 1 and counts["drafts_unchecked"] == 1
+
+    outbox = run(state.get_outbox())
+    assert [(o["to_email"], o["status"], o["step"], o["kind"]) for o in outbox] == [
+        ("kit@example.com", "pending_review", 1, "sequence")]
+    assert outbox[0]["body"].startswith("Hi Kit,\n\nWould you")
+    assert run(state.get_prospect_by_email("kit@example.com")).status == "queued"   # the Writer skips them
+    assert run(state.get_prospect_by_email("ash@example.org")).status == "new"
+    assert run(state.get_campaigns_by_status("draft")) == []                       # the Sender renders nothing over them
+    (campaign,) = run(state.get_campaigns_by_status("active"))
+    assert len(campaign.sequence) == 1                                            # no follow-ups
 
 
 def test_an_unchecked_import_is_all_guesses_which_are_never_sent_to(tmp_path):
